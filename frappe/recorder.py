@@ -428,7 +428,9 @@ class Recorder:
 
 	def _unpatch_sql(self):
 		for db in self.patched_databases:
-			db.sql = db._sql
+			# assigning the original back would keep `sql` on the instance and hide patches on the class
+			vars(db).pop("sql", None)
+			vars(db).pop("_sql", None)
 
 
 def do_not_record(function):
@@ -501,7 +503,7 @@ def stop(*args, **kwargs):
 @frappe.whitelist()
 @do_not_record
 @administrator_only
-def get(uuid=None, *args, **kwargs):
+def get(uuid: str | None = None, *args, **kwargs):
 	if uuid:
 		result = frappe.cache.hget(RECORDER_REQUEST_HASH, uuid)
 	else:

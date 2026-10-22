@@ -79,6 +79,7 @@ class SystemSettings(Document):
 		max_file_size: DF.Int
 		max_report_rows: DF.Int
 		max_signups_allowed_per_hour: DF.Int
+		max_zip_extract_size: DF.Int
 		minimum_password_score: DF.Literal["1", "2", "3", "4"]
 		number_format: DF.Literal[
 			"#,###.##",
@@ -247,12 +248,11 @@ def load():
 	if "System Manager" not in frappe.get_roles():
 		frappe.throw(_("Not permitted"), frappe.PermissionError)
 
-	all_defaults = frappe.db.get_defaults()
 	defaults = {}
 
 	for df in frappe.get_meta("System Settings").get("fields"):
 		if df.fieldtype in ("Select", "Data"):
-			defaults[df.fieldname] = all_defaults.get(df.fieldname)
+			defaults[df.fieldname] = get_system_settings(df.fieldname)
 
 	return {"timezones": get_all_timezones(), "defaults": defaults}
 
