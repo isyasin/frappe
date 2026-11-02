@@ -5,8 +5,6 @@ HTTP using a site-scoped token both written into site_config on site creation.""
 import re
 from urllib.parse import parse_qs, quote, urlsplit
 
-import requests
-
 import frappe
 from frappe import _
 from frappe.utils import cint
@@ -70,6 +68,8 @@ class PilotClient:
 		return self.site_path(f"{path}/{suffix.lstrip('/')}" if suffix else path)
 
 	def _request(self, method: str, path: str, data: dict | None = None):
+		import requests
+
 		try:
 			response = requests.request(
 				method,
@@ -123,10 +123,15 @@ class PilotClient:
 # --- access control -------------------------------------------------------
 
 
+def is_v2_site() -> bool:
+	"""A site is cloud-managed (Frappe Cloud V2) when its bench wrote pilot credentials into
+	the site config. Self-hosted and V1 sites never have these."""
+	return bool(frappe.conf.get("pilot_endpoint") and frappe.conf.get("pilot_auth_token"))
+
+
 def is_cloud_settings_enabled() -> bool:
-	"""A site is cloud-managed when its bench wrote pilot credentials into the
-	site config. Self-hosted sites never have these, so the modal stays hidden."""
-	if not (frappe.conf.get("pilot_endpoint") and frappe.conf.get("pilot_auth_token")):
+	"""Self-hosted sites aren't V2 sites, so the modal stays hidden."""
+	if not is_v2_site():
 		return False
 	if frappe.session.user == "Guest":
 		return False

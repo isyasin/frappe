@@ -6,17 +6,15 @@ import io
 import mimetypes
 import os
 import subprocess
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
-import cssutils
 import pdfkit
 import pdfkit.api
 from pdfkit.pdfkit import PDFKit as OriginalPDFKit
 
 pdfkit.source.unicode = str  # NOTE: upstream bug; PYTHONOPTIMIZE=1 optimized this away
-from bs4 import BeautifulSoup
 from packaging.version import Version
-from pypdf import PdfReader, PdfWriter, errors
 
 import frappe
 from frappe import _
@@ -26,7 +24,10 @@ from frappe.utils.caching import redis_cache
 from frappe.utils.data import get_url
 from frappe.utils.jinja_globals import bundled_asset, is_rtl
 
-cssutils.log.setLog(frappe.logger("cssutils"))
+if TYPE_CHECKING:
+	import cssutils
+	from bs4 import BeautifulSoup
+	from pypdf import PdfWriter
 
 PDF_CONTENT_ERRORS = [
 	"ContentNotFoundError",
@@ -122,6 +123,8 @@ def get_pdf(html, options=None, output: PdfWriter | None = None, smart_shrinking
 		# Set filename property to false, so no file is actually created
 		filedata = pdfkit.from_string(html, options=options or {}, verbose=True)
 
+		from pypdf import PdfReader, PdfWriter
+
 		# create in-memory binary streams from filedata and create a PdfReader object
 		reader = PdfReader(io.BytesIO(filedata))
 	except OSError as e:
@@ -167,6 +170,16 @@ def measure_time(func):
 		return result
 
 	return wrapper
+
+
+def encrypt_pdf(content: bytes, password: str) -> bytes:
+	from pypdf import PdfReader, PdfWriter
+
+	writer = PdfWriter(clone_from=PdfReader(io.BytesIO(content)))
+	writer.encrypt(password)
+	stream = io.BytesIO()
+	writer.write(stream)
+	return stream.getvalue()
 
 
 @measure_time
@@ -270,6 +283,8 @@ def get_cookie_options():
 
 def read_options_from_html(html):
 	options = {}
+	from bs4 import BeautifulSoup
+
 	soup = BeautifulSoup(html, "html5lib")
 
 	options.update(prepare_header_footer(soup))
@@ -293,7 +308,7 @@ def read_options_from_html(html):
 	return str(soup), options
 
 
-def get_print_format_styles(soup: BeautifulSoup) -> list[cssutils.css.Property]:
+def get_print_format_styles(soup: "BeautifulSoup") -> list["cssutils.css.Property"]:
 	"""
 	Get styles purely on class 'print-format'.
 	Valid:
@@ -307,6 +322,10 @@ def get_print_format_styles(soup: BeautifulSoup) -> list[cssutils.css.Property]:
 	Returns:
 	[cssutils.css.Property(name='margin-top', value='50mm', priority=''), ...]
 	"""
+	import cssutils
+
+	cssutils.log.setLog(frappe.logger("cssutils"))
+
 	stylesheet = ""
 	style_tags = soup.find_all("style")
 
@@ -315,7 +334,7 @@ def get_print_format_styles(soup: BeautifulSoup) -> list[cssutils.css.Property]:
 		stylesheet += cstr(style_tag.string)
 
 	# Use css parser to tokenize the classes and their styles
-	parsed_sheet = cssutils.parseString(stylesheet)
+	parsed_sheet = cssutils.CSSParser(fetcher=lambda url: (None, "")).parseString(stylesheet)
 
 	# Get all styles that are only for .print-format
 	valid_styles = []
@@ -332,6 +351,8 @@ def get_print_format_styles(soup: BeautifulSoup) -> list[cssutils.css.Property]:
 
 
 def inline_private_images(html) -> str:
+	from bs4 import BeautifulSoup
+
 	soup = BeautifulSoup(html, "html.parser")
 	for img in soup.find_all("img"):
 		if b64 := _get_base64_image(img["src"]):
@@ -359,7 +380,7 @@ def _get_base64_image(src):
 		frappe.logger("pdf").error("Failed to convert inline images to base64", exc_info=True)
 
 
-def prepare_header_footer(soup: BeautifulSoup):
+def prepare_header_footer(soup: "BeautifulSoup"):
 	options = {}
 
 	head = soup.find("head").contents
@@ -459,30 +480,47 @@ def pdf_contains_js(file_content: bytes):
 	"""
 	from io import BytesIO
 
+	from pypdf import PdfReader, errors
+	from pypdf.generic import IndirectObject
+
 	reader = PdfReader(BytesIO(file_content))
 
-	def has_javascript(obj):
+	def has_javascript(obj, seen=None):
+		if seen is None:
+			seen = set()
+		if isinstance(obj, IndirectObject):
+			key = (obj.idnum, obj.generation)
+			if key in seen:
+				return False
+			seen.add(key)
+			obj = obj.get_object()
 		if isinstance(obj, dict):
 			for key, value in obj.items():
+				if key == "/Parent":
+					continue
 				if key in ("/JS", "/JavaScript"):
 					return True
-				if has_javascript(value):
+				if has_javascript(value, seen):
 					return True
 		elif isinstance(obj, list):
 			for item in obj:
-				if has_javascript(item):
+				if has_javascript(item, seen):
 					return True
 		return False
 
 	root = reader.trailer.get("/Root", {})
-	if has_javascript(root):
-		return True
 
 	try:
+		if has_javascript(root):
+			return True
+
 		for page in reader.pages:
 			if has_javascript(page):
 				return True
 	except errors.FileNotDecryptedError:
+		# resolving any indirect object (root, page, or otherwise) requires
+		# decryption; an encrypted file we can't decrypt is treated as not
+		# containing JS, same as an unreadable/undecryptable file always was
 		pass
 
 	return False
