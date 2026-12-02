@@ -15,6 +15,25 @@ class TestReportview(IntegrationTestCase):
 		previous_form_dict = frappe.local.form_dict
 		self.addCleanup(setattr, frappe.local, "form_dict", previous_form_dict)
 
+	def test_get_leaves_out_comments_field(self):
+		with self.set_user("test@example.com"):
+			todo = self.make_todo("Report view comments field")
+			todo.add_comment("Comment", "First comment")
+			frappe.local.form_dict = frappe._dict(
+				doctype="ToDo",
+				fields=["name", "_comments", "`tabToDo`.`_comments`"],
+				filters={"name": todo.name},
+				with_comment_count=1,
+			)
+			result = get()
+			self.assertEqual(result["keys"], ["name", "_comment_count"])
+			self.assertEqual(result["values"], [[todo.name, 1]])
+
+			frappe.local.form_dict = frappe._dict(
+				doctype="ToDo", fields=["name"], filters=[["ToDo", "_comments", "like", "%a%"]]
+			)
+			self.assertRaises(frappe.DataError, get)
+
 	def test_csv(self):
 		from csv import QUOTE_ALL, QUOTE_MINIMAL, QUOTE_NONE, QUOTE_NONNUMERIC, DictReader
 		from io import StringIO
@@ -192,6 +211,8 @@ class TestReportview(IntegrationTestCase):
 		)
 
 		frappe.db.delete("Email Queue")
+		user_email = frappe.get_cached_value("User", frappe.session.user, "email")
+		frappe.db.delete("Email Unsubscribe", {"email": user_email})
 		export_query()
 		email_queue = frappe.get_all("Email Queue")
 
@@ -243,6 +264,34 @@ class TestReportview(IntegrationTestCase):
 		)
 
 		self.assertEqual(frappe.local.response["_link_titles"]["Role::System Manager"], "System Manager")
+
+	def test_get_sends_link_titles_for_aliased_child_table_columns(self):
+		self.enable_link_titles("User")
+		group = frappe.get_doc(
+			{
+				"doctype": "User Group",
+				"name": "Report Link Titles",
+				"user_group_members": [{"user": "test@example.com"}],
+			}
+		).insert()
+		frappe.get_doc("User", "test@example.com").add_roles("System Manager")
+		full_name = frappe.db.get_value("User", "test@example.com", "full_name")
+		self.assertNotEqual(full_name, "test@example.com")
+
+		with self.set_user("test@example.com"):
+			result = self.get_rows(
+				doctype="User Group",
+				fields=[
+					"`tabUser Group`.`name`",
+					"`tabUser Group Member`.`user` as 'User Group Member:user'",
+				],
+				filters={"name": group.name},
+				with_link_titles=1,
+			)
+
+			self.assertEqual(result["keys"], ["name", "User Group Member:user"])
+			self.assertEqual(result["values"][0][1], "test@example.com")
+			self.assertEqual(frappe.local.response["_link_titles"]["User::test@example.com"], full_name)
 
 	def get_todo_rows(self, name, **extra_params):
 		return self.get_rows(

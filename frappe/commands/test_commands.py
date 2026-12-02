@@ -38,6 +38,7 @@ from frappe.installer import add_to_installed_apps, remove_app
 from frappe.query_builder.utils import db_type_is
 from frappe.tests import IntegrationTestCase, timeout
 from frappe.tests.test_query_builder import run_only_if
+from frappe.tests.utils.test_capabilities import TestService, requires_test_service
 from frappe.utils import add_to_date, execute_in_shell, get_bench_path, get_bench_relative_path, now
 from frappe.utils.backups import BackupGenerator, fetch_latest_backups
 from frappe.utils.jinja_globals import bundled_asset
@@ -920,24 +921,28 @@ class TestRemoveApp(IntegrationTestCase):
 		self.assert_failed_uninstall_can_be_finished(deleting_doctype_times_out("Abc Test Uninstall One"))
 
 	def assert_failed_uninstall_can_be_finished(self, failure):
-		from frappe.installer import get_app_owned_modules
+		from frappe.installer import get_app_owned_modules, remove_from_installed_apps
 
 		app = "abc_test_uninstall_app"
 		module = "Abc Test Uninstall Module"
 		doctypes = ["Abc Test Uninstall One", "Abc Test Uninstall Two"]
 		self.addCleanup(self.delete_uninstall_leftovers, module, doctypes)
+		self.addCleanup(remove_from_installed_apps, app)
 		self.make_app_module(app, module, doctypes)
+		add_to_installed_apps(app)
 
 		with fake_app_without_hooks(app), self.set_user("test@example.com"):
 			with failure, self.assertRaises(frappe.QueryTimeoutError):
-				remove_app(app, yes=True, no_backup=True, force=True)
+				remove_app(app, yes=True, no_backup=True)
 			frappe.db.rollback()
 			frappe.flags.in_uninstall = False
 
+			self.assertIn(app, frappe.get_installed_apps())
 			self.assertEqual(get_app_owned_modules(app), [module])
 
-			remove_app(app, yes=True, no_backup=True, force=True)
+			remove_app(app, yes=True, no_backup=True)
 
+		self.assertNotIn(app, frappe.get_installed_apps())
 		for doctype in doctypes:
 			self.assertFalse(frappe.db.exists("DocType", doctype))
 			self.assertFalse(frappe.db.table_exists(doctype, cached=False))
@@ -1198,6 +1203,8 @@ class TestDBCli(BaseTestCommands):
 			self.execute("bench --site {site} db-console -c 'select 1'")
 		elif frappe.db.db_type == "mariadb":
 			self.execute("bench --site {site} db-console -e 'select 1'")
+		else:
+			self.execute("bench --site {site} db-console 'select 1'")
 		self.assertEqual(self.returncode, 0)
 		self.assertIn("1", self.stdout)
 
@@ -1312,6 +1319,7 @@ class TestGunicornWorker(IntegrationTestCase):
 		self.assertLessEqual(get_total_usage(), usage_threshold)
 
 
+@requires_test_service(TestService.BACKGROUND_WORKER)
 class TestRQWorker(IntegrationTestCase):
 	def spawn_rq(self, args=None, pool=False):
 		self.handle = subprocess.Popen(

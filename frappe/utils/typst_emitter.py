@@ -275,6 +275,29 @@ def typst_font_paths() -> list[str]:
 	return [os.path.abspath(path)] if os.path.isdir(path) else []
 
 
+_typst_fonts = {}
+
+
+def typst_fonts():
+	"""The fonts Typst prints with. Scanning every system font costs more than the
+	compile itself, so one set is kept per process and rebuilt when the site or its
+	cached families change."""
+	import os
+
+	import typst
+
+	paths = typst_font_paths()
+	# family dirs never hold a dot; dotted entries are fetch sentinels and scratch dirs
+	families = sorted(name for name in os.listdir(paths[0]) if "." not in name) if paths else []
+	key = (*paths, *families)
+	fonts = _typst_fonts.get(key)
+	if fonts is None:
+		fonts = typst.Fonts(font_paths=paths)
+		_typst_fonts.clear()
+		_typst_fonts[key] = fonts
+	return fonts
+
+
 def compile_typst_source(source: str) -> bytes:
 	"""Compile standalone Typst markup in a confined tempdir, against the same
 	font set prints use."""
@@ -288,12 +311,23 @@ def compile_typst_source(source: str) -> bytes:
 		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
 		with open(path, "w") as f:
 			f.write(source)
-		return typst.compile(path, root=tmp, font_paths=typst_font_paths())
+		return typst.compile(path, root=tmp, font_paths=typst_fonts())
 
 
 def font_family(font: str | None) -> str:
 	"""The family the print renders in — `print_format_font.css` falls back to Inter."""
 	return font if font and font != "Default" else DEFAULT_FONT
+
+
+def _font_cache_path(family: str) -> str | None:
+	"""The cache directory for a family once it holds something."""
+	import os
+
+	safe_family = re.sub(r"[^A-Za-z0-9 _-]", "", family).replace(" ", "_")
+	if not safe_family:
+		return None
+	path = os.path.join(frappe.get_site_path("private", "files", "typst_fonts"), safe_family)
+	return path if os.path.isdir(path) and os.listdir(path) else None
 
 
 def ensure_typst_fonts(family: str | None):
@@ -400,12 +434,13 @@ def typst_escape(value):
 def render_typst_template(markup: str, context: dict) -> str:
 	"""Jinja for Typst blocks — every interpolated value is escaped so document
 	content crosses as text, never as Typst code; the markup around it stays raw."""
-	from frappe.utils.jinja import get_jenv
+	from frappe.utils.jinja import get_jenv, safe_render_flags
 
 	env = get_jenv().overlay(finalize=typst_escape, autoescape=False)
 	env.filters = env.filters.copy()
 	env.filters["typst_raw"] = TypstRaw
-	return env.from_string(markup).render(context)
+	with safe_render_flags():
+		return env.from_string(markup).render(context)
 
 
 def has_jinja(markup: str) -> bool:
@@ -475,6 +510,7 @@ def _text_value(html_ish: str) -> str:
 	value = _list_markers(value)
 	value = re.sub(r"<br\s*/?>[ \t]*\n?", "\n", value, flags=re.I)
 	value = re.sub(r"</(p|div|tr|li|h[1-6])>[ \t]*\n?", "\n", value, flags=re.I)
+	value = re.sub(r"</t[dh]>(?=<t[dh])", " ", value, flags=re.I)
 	value = frappe.utils.strip_html(value)
 	return unescape_html(value).strip()
 
@@ -696,8 +732,8 @@ class TypstEmitter:
 			else:
 				ruled = 'stroke: (bottom: 1.125pt + rgb("#e2e2e2")), inset: (bottom: 0.35em)'
 				spacing = "0.75em"
-			heading = f"#block(width: 100%, {ruled})[{label}]"
-			body = f"#stack(spacing: {spacing},\n[{heading}],\n[{body}])"
+			heading = f"#block(width: 100%, sticky: true, below: {spacing}, {ruled})[{label}]"
+			body = f"{heading}\n{body}"
 
 		block_args = self._section_block_args(section)
 		if section.get("keep_together"):
@@ -788,19 +824,19 @@ class TypstEmitter:
 
 		if len(cells) == 1:
 			return cells[0][1:-1]
-		if section.get("field_borders") and section.get("grid_borders") != "rows":
+		if section.get("field_borders"):
 			pad = pt(section.get("cell_padding"), 8)
 			# both HTML surfaces force gap to 0 in bordered mode — spacing comes
 			# from the cell padding on either side of the divider
 			gutter = pad
+			rule = "none" if section.get("grid_borders") == "rows" else hairline(section.get("border_color"))
 			divided = [cells[0]]
 			for cell in cells[1:]:
-				rule = hairline(section.get("border_color"))
 				divided.append(f"grid.cell(stroke: (left: {rule}), inset: (left: {pad}pt))" + cell)
 			return (
-				f"#grid(columns: ({', '.join(widths)}), column-gutter: {gutter}pt, align: top,\n"
+				f"#pad(y: -{pad}pt, grid(columns: ({', '.join(widths)}), column-gutter: {gutter}pt, inset: (y: {pad}pt), align: top,\n"
 				+ ",\n".join(divided)
-				+ ")"
+				+ "))"
 			)
 		return (
 			f"#grid(columns: ({', '.join(widths)}), column-gutter: {gap_pt}pt, align: top,\n"
@@ -818,7 +854,7 @@ class TypstEmitter:
 		if section.get("field_borders") and section.get("grid_borders") != "columns" and len(parts) > 1:
 			pad = pt(section.get("cell_padding"), 8)
 			ruled = [
-				f"#block(width: 100%, stroke: (bottom: {hairline(section.get('border_color'))}), inset: (bottom: {pad}pt))[{p}]"
+				f"#block(width: 100%, stroke: (bottom: {hairline(section.get('border_color'))}), inset: (bottom: {pad}pt), outset: (x: {pad}pt))[{p}]"
 				for p in parts[:-1]
 			] + [parts[-1]]
 			body = f"#stack(spacing: {pad}pt,\n" + ",\n".join(f"[{p}]" for p in ruled) + ")"
@@ -953,6 +989,8 @@ class TypstEmitter:
 			return ""
 		if df.get("fieldtype") == "Check":
 			return _("Yes") if frappe.utils.cint(value) else _("No")
+		if df.get("fieldtype") == "Attach":
+			return frappe.utils.cstr(value).rsplit("/", 1)[-1]
 		return _text_value(self.doc.get_formatted(fieldname))
 
 	def _label_color(self, df=None) -> str:
@@ -994,8 +1032,22 @@ class TypstEmitter:
 			if align in ("center", "right") and section.get("field_orientation") != "left-right":
 				body = f"#grid(columns: (auto, 1fr), column-gutter: {gap_pt}pt, [{label}], [#align({align})[{value_text}]])"
 				return self._text_props(df, body)
+			if section.get("field_orientation") == "left-right" and align not in ("center", "right"):
+				if df.get("label_justify") == "space-between":
+					body = f"#grid(columns: (auto, 1fr), column-gutter: {gap_pt}pt, [{label}], [#align(right)[{value_text}]])"
+					return self._text_props(df, body)
+				if df.get("label_justify") == "space-evenly":
+					body = f"#grid(columns: (1fr, auto, 1fr, auto, 1fr), column-gutter: {gap_pt}pt, [], [{label}], [], [{value_text}], [])"
+					return self._text_props(df, body)
 			body = f"#grid(columns: (auto, auto), column-gutter: {gap_pt}pt, [{label}], [{value_text}])"
 			return _aligned(self._text_props(df, body), align)
+		if (
+			show_label == "hide"
+			and section.get("field_orientation") == "left-right"
+			and align not in ("center", "right")
+			and df.get("label_justify") == "space-evenly"
+		):
+			return _aligned(self._text_props(df, value_text), "center")
 		spacing = gap_effect if gap_effect is not None else 4
 		parts = [f"[{label}]"] if label else []
 		parts.append(f"[{value_text}]")
@@ -1076,6 +1128,12 @@ class TypstEmitter:
 			return None
 
 	def _embed_image(self, src) -> str | None:
+		import io
+		from contextlib import suppress
+		from xml.etree import ElementTree
+
+		from PIL import Image, ImageFile
+
 		if not src:
 			return None
 		src = str(src)
@@ -1085,10 +1143,23 @@ class TypstEmitter:
 		name = None
 		if data is not None:
 			kind = filetype.image_match(data)
-			if kind and kind.extension in ("png", "apng", "jpg", "gif", "webp"):
-				name = self._asset("png" if kind.extension == "apng" else kind.extension, data)
-			elif not kind and src.split("?", 1)[0].lower().endswith(".svg"):
-				name = self._asset("svg", data)
+			with suppress(OSError, SyntaxError, Image.DecompressionBombError):
+				if kind and kind.extension in ("png", "apng", "jpg", "gif", "webp"):
+					# Typst rejects a cut GIF; verify() skips GIFs, and load() passes one once
+					# frappe.utils.image sets LOAD_TRUNCATED_IMAGES, which Parser does not read
+					if kind.extension == "gif":
+						parser = ImageFile.Parser()
+						parser.feed(data)
+						parser.close()
+					else:
+						with Image.open(io.BytesIO(data)) as image:
+							image.verify()
+					name = self._asset("png" if kind.extension == "apng" else kind.extension, data)
+				elif not kind and src.split("?", 1)[0].lower().endswith(".svg"):
+					# Typst reads every SVG as UTF-8, whatever encoding its XML declaration names
+					root = ElementTree.fromstring(data, ElementTree.XMLParser(encoding="utf-8"))
+					if root.tag.rpartition("}")[2] == "svg":
+						name = self._asset("svg", data)
 		self._embedded[src] = name
 		return name
 
@@ -1283,14 +1354,26 @@ class TypstEmitter:
 				fieldname = mf.get("fieldname")
 				if not fieldname or mf.get("fieldtype") in MERGE_IMAGE_FIELDTYPES:
 					continue
-				value = _text_value(format_field_value(row, mf))
-				if not value:
+				raw = format_field_value(row, mf)
+				value = _text_value("" if raw is None else str(raw))
+				if not value.strip():
 					continue
+				label = ""
+				if mf.get("show_label"):
+					doctype = row.get("doctype")
+					label = (
+						_(frappe.get_meta(doctype).get_label(fieldname) or fieldname, context=doctype) + ":"
+					)
 				if first_text:
-					lines.append(f"#text(weight: 500, {q(value)})")
+					line = f"#text(weight: 500, {q(value)})"
+					if label:
+						line = f"#text(weight: 600, {q(label)}) {line}"
 					first_text = False
 				else:
-					lines.append(muted_text(value))
+					line = muted_text(value)
+					if label:
+						line = f'#text(size: 0.85em, weight: 600, fill: rgb("{MUTED}"), {q(label)}) {line}'
+				lines.append(line)
 			if not lines:
 				body = ""
 			elif len(lines) == 1:
